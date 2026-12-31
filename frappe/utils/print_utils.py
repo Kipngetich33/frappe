@@ -373,7 +373,6 @@ def attach_print(
 		with print_language(lang):
 			content = ""
 			if cint(print_settings.send_print_as_pdf):
-				ext = ".pdf"
 				stored_pdf = not (html or doc) and print_stored_pdf(
 					doctype,
 					name,
@@ -418,16 +417,16 @@ def attach_print(
 					kwargs["as_pdf"] = True
 					content = get_print(doctype, name, **kwargs)
 			else:
-				ext = ".html"
 				content = html or scrub_urls(get_print(doctype, name, **kwargs)).encode("utf-8")
 	finally:
 		frappe.local.flags.ignore_print_permissions = False
 
-	if not file_name:
-		file_name = name
-	file_name = cstr(file_name).replace(" ", "").replace("/", "-") + ext
+	return {"fname": get_print_file_name(name, file_name), "fcontent": content}
 
-	return {"fname": file_name, "fcontent": content}
+
+def get_print_file_name(name, file_name=None):
+	ext = ".pdf" if cint(frappe.db.get_single_value("Print Settings", "send_print_as_pdf")) else ".html"
+	return cstr(file_name or name).replace(" ", "").replace("/", "-") + ext
 
 
 def parse_float_and_unit(input_text, default_unit="px"):

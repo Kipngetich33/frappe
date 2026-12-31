@@ -12,7 +12,12 @@ from bs4 import BeautifulSoup
 import frappe
 from frappe.core.utils import html_to_plain_text
 from frappe.database import get_db
-from frappe.email.doctype.email_queue.email_queue import SendMailContext, get_email_retry_limit, send_now
+from frappe.email.doctype.email_queue.email_queue import (
+	SendMailContext,
+	get_email_retry_limit,
+	get_preview,
+	send_now,
+)
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_query_builder import db_type_is, run_only_if
 from frappe.tests.utils import delete_docs_if_committed
@@ -577,3 +582,113 @@ class TestEmailQueue(IntegrationTestCase):
 
 		self.assertEqual(rendered_as, [user])
 		self.assertEqual(frappe.session.user, "Administrator")
+
+	def queue_and_preview(self, **kwargs):
+		"""Queue an email as a normal user and return its preview, checking that nothing is written."""
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		queue = frappe.sendmail(
+			**{"recipients": ["customer@example.com"], "subject": "Preview", "message": "<p>Hello</p>"}
+			| kwargs
+		)
+		before = frappe.get_doc("Email Queue", queue.name).as_dict()
+		files = frappe.db.count("File")
+
+		preview = get_preview(queue.name)
+
+		self.assertEqual(frappe.get_doc("Email Queue", queue.name).as_dict(), before)
+		self.assertEqual(frappe.db.count("File"), files)
+		return preview
+
+	def test_preview_shows_html_body_and_real_recipients(self):
+		preview = self.queue_and_preview(
+			sender="Example Store <test@example.com>",
+			cc=["manager@example.com"],
+			message="<p>Hello <b>Jane</b></p>",
+		)
+
+		self.assertEqual(preview["subject"], "Preview")
+		self.assertEqual((preview["sender_name"], preview["sender"]), ("Example Store", "test@example.com"))
+		self.assertEqual(preview["to"], "customer@example.com")
+		self.assertEqual(preview["cc"], "manager@example.com")
+		self.assertEqual(BeautifulSoup(preview["content"], "html.parser").b.text, "Jane")
+		self.assertFalse(preview["is_redacted"])
+
+	def test_preview_escapes_plain_text_body(self):
+		queue = frappe.new_doc(
+			"Email Queue",
+			sender="test@example.com",
+			message="Subject: Plain\nTo: <!--recipient-->\n\n1 < 2 <b>\nBye\n",
+			recipients=[{"recipient": "customer@example.com"}],
+		).insert()
+
+		with self.set_user("test@example.com"):
+			preview = get_preview(queue.name)
+
+		self.assertEqual(preview["content"], "1 &lt; 2 &lt;b&gt;<br>Bye<br>")
+
+	def test_preview_embeds_inline_image(self):
+		preview = self.queue_and_preview(
+			message='<img embed="files/logo.png">',
+			inline_images=[{"filename": "files/logo.png", "filecontent": b"image"}],
+		)
+
+		self.assertIn('src="data:image/png;base64,aW1hZ2U="', preview["content"])
+		self.assertEqual(preview["attachments"], [])
+
+	def test_preview_lists_attachments_without_rendering_them(self):
+		file = frappe.get_doc(doctype="File", file_name="queued.txt", content="queued", is_private=1).insert()
+		self.addCleanup(file.delete)
+
+		with patch("frappe.attach_print") as attach_print:
+			preview = self.queue_and_preview(
+				attachments=[
+					{"fname": "embedded.txt", "fcontent": "embedded"},
+					{"fid": file.name},
+					{"file_url": file.file_url},
+					{"print_format_attachment": 1, "doctype": "User", "name": "test@example.com"},
+					{"fid": "deleted-file"},
+				]
+			)
+
+		attach_print.assert_not_called()
+		self.assertEqual(
+			preview["attachments"],
+			["embedded.txt", file.file_name, file.file_name, "test@example.com.pdf", "deleted-file"],
+		)
+
+	def test_preview_has_no_working_tracker_or_unsubscribe_link(self):
+		preview = self.queue_and_preview(
+			reference_doctype="User",
+			reference_name="Administrator",
+			unsubscribe_message="Unsubscribe",
+			expose_recipients="footer",
+			email_read_tracker_url="/api/method/frappe.ping",
+		)
+		content = BeautifulSoup(preview["content"], "html.parser")
+
+		self.assertEqual(content.find("a", string="Unsubscribe")["href"], "#")
+		self.assertIn("This email was sent to customer@example.com", content.text)
+		self.assertNotIn("/api/method/", preview["content"])
+		self.assertNotIn("<!--email_open_check", preview["content"])
+
+	def test_preview_of_redacted_and_empty_message(self):
+		queue = frappe.sendmail(recipients=["customer@example.com"], subject="Secret", message="Body")
+		with patch.object(queue, "update_db", lambda commit, **values: queue.db_set(values)):
+			queue.redact_message()
+
+		with self.set_user("test@example.com"):
+			preview = get_preview(queue.name)
+			self.assertTrue(preview["is_redacted"])
+			self.assertEqual((preview["subject"], preview["content"]), ("Secret", ""))
+
+			queue.db_set("message", None)
+			preview = get_preview(queue.name)
+			self.assertFalse(preview["is_redacted"])
+			self.assertEqual((preview["to"], preview["content"]), ("customer@example.com", ""))
+
+	def test_preview_needs_read_permission(self):
+		queue = frappe.sendmail(recipients=["customer@example.com"], subject="Private", message="Body")
+
+		with self.set_user("test2@example.com"):
+			self.assertRaises(frappe.PermissionError, get_preview, queue.name)

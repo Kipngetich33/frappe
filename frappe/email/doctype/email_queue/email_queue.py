@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import quopri
 import smtplib
@@ -10,7 +11,7 @@ import traceback
 from contextlib import suppress
 from email.parser import Parser
 from email.policy import SMTP
-from email.utils import formatdate
+from email.utils import formatdate, parseaddr
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from frappe.utils import (
 	add_days,
 	cint,
 	cstr,
+	escape_html,
 	extract_email_id,
 	get_hook_method,
 	get_string_between,
@@ -39,6 +41,7 @@ from frappe.utils import (
 	sbool,
 	split_emails,
 )
+from frappe.utils.print_utils import get_print_file_name
 from frappe.utils.verified_command import get_signed_params
 
 if TYPE_CHECKING:
@@ -166,6 +169,18 @@ class EmailQueue(Document):
 	@property
 	def attachments_list(self):
 		return json.loads(self.attachments) if self.attachments else []
+
+	def get_attachment_names(self) -> list[str]:
+		"""Return the names of the attachments added when the email is sent, without creating them."""
+		names = []
+		for attachment in self.attachments_list:
+			if attachment.get("fid") or attachment.get("file_url"):
+				key = "name" if attachment.get("fid") else "file_url"
+				value = attachment.get("fid") or attachment["file_url"]
+				names.append(frappe.db.get_value("File", {key: value}, "file_name") or value)
+			elif attachment.get("print_format_attachment") == 1:
+				names.append(get_print_file_name(attachment["name"], attachment.get("file_name")))
+		return names
 
 	def get_email_account(self, raise_error=False):
 		if self.email_account:
@@ -632,6 +647,58 @@ def send_now(name: str | int, force_send: bool = False):
 	if record:
 		record.check_permission()
 		record.send(force_send=force_send)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_preview(name: str | int) -> dict:
+	"""Return the queued email as its recipients see it, without the open tracker and unsubscribe link."""
+	doc: EmailQueue = frappe.read_doc("Email Queue", name)
+	context = SendMailContext(doc)
+	to = ", ".join(doc.to)
+
+	message = cstr(doc.message)
+	for placeholder, value in {
+		"tracker": "",
+		"tracker_text": "",
+		"unsubscribe_url": "#",
+		"cc": context.get_receivers_str(),
+		"recipient": to,
+	}.items():
+		message = message.replace(context.message_placeholder(placeholder), value)
+
+	mail = Parser(policy=SMTP).parsestr(message)
+	body = mail.get_body(preferencelist=("html", "plain"))
+	content = body.get_content() if body else ""
+	is_redacted = content.strip() == REDACTED_MESSAGE
+
+	if is_redacted:
+		content = ""
+	elif body and body.get_content_subtype() == "plain":
+		content = escape_html(content).replace("\n", "<br>")
+
+	attachments = []
+	for part in mail.walk():
+		if part.is_attachment():
+			attachments.append(part.get_filename())
+		elif part["Content-ID"] and part.get_content_maintype() == "image":
+			data = base64.b64encode(part.get_payload(decode=True)).decode()
+			content = content.replace(
+				f"cid:{part['Content-ID'].strip('<>')}", f"data:{part.get_content_type()};base64,{data}"
+			)
+
+	sender = cstr(mail["From"]) or doc.sender
+	sender_name, sender_email = parseaddr(sender)
+
+	return {
+		"subject": cstr(mail["Subject"]),
+		"sender_name": sender_name,
+		"sender": sender_email or sender,
+		"to": cstr(mail["To"]) or to,
+		"cc": cstr(mail["CC"]) or ", ".join(doc.cc),
+		"attachments": attachments + doc.get_attachment_names(),
+		"content": content.strip(),
+		"is_redacted": is_redacted,
+	}
 
 
 @frappe.whitelist(methods=["POST"])
